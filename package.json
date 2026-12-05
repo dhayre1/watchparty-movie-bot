@@ -4,7 +4,7 @@
   "type": "module",
   "main": "watchparty_bot.js",
   "scripts": {
-    "start": "node -e \"const fs=require('fs'),m=fs.readFileSync('Dockerfile','utf8').match(/echo '([^']+)' \\| base64 -d > watchparty_bot\\.js/);if(m&&!fs.existsSync('watchparty_bot.js'))fs.writeFileSync('watchparty_bot.js',Buffer.from(m[1],'base64'));\" && node watchparty_bot.js"
+    "start": "node watchparty_bot.js"
   },
   "dependencies": {
     "discord.js": "^14.16.3",
