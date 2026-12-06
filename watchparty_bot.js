@@ -1,14 +1,17 @@
 /**
- * Synced HD Watch-Party Movie Bot + Upload Dashboard
+ * Synced HD Watch-Party Movie Bot + Discord Activity + Upload Dashboard
  *
- * Host free (no card) on Back4App Containers (separate from your Render 750h quota)
- * or on Render (without cron-job.org so it sleeps when you aren't watching).
+ * Works BOTH:
+ *   1. Directly inside Discord Activities (Android, iOS, Web, Desktop) via URL Mappings:
+ *        /pd  -> pixeldrain.com
+ *        /    -> watchparty-movie-bot-1.onrender.com
+ *   2. In any external browser (/watch for synced playback, / or /admin for upload dashboard)
  *
- * Discord Commands:
- *   /playlocalvc - Pick a movie from your dashboard & post a 1-tap Synced Watch Room link
- *   /upload      - Get your private Upload Dashboard link
- *   /pause       - Pause the movie for everyone in the Watch Room
- *   /resume      - Resume the movie for everyone in the Watch Room
+ * Discord Slash Commands:
+ *   /playlocalvc - Pick a movie from your dashboard & post a Watch Room link
+ *   /upload      - Get your private Movie Upload Dashboard link
+ *   /pause       - Pause the movie for everyone
+ *   /resume      - Resume the movie for everyone
  */
 
 import fs from 'node:fs';
@@ -141,6 +144,17 @@ wss.on('connection', (ws) => {
         }
         roomState.updatedAt = Date.now();
         broadcastState();
+      } else if (msg.type === 'selectMovie' && msg.id) {
+        const movie = listAllMovies().find((m) => m.id === msg.id);
+        if (movie) {
+          roomState.movieId = movie.id;
+          roomState.title = movie.title;
+          roomState.src = movie.src;
+          roomState.paused = false;
+          roomState.currentTime = 0;
+          roomState.updatedAt = Date.now();
+          broadcastState();
+        }
       }
     } catch (_) {}
   });
@@ -164,6 +178,13 @@ const upload = multer({
 });
 
 app.get('/health', (_req, res) => res.send('OK'));
+
+// Public movie list (titles + IDs only) for the Activity dropdown
+app.get('/api/public-movies', (_req, res) => {
+  res.json({
+    movies: listAllMovies().map((m) => ({ id: m.id, title: m.title, sizeMb: m.sizeMb })),
+  });
+});
 
 // Range-supported HD video streaming
 app.get('/stream/:name', (req, res) => {
@@ -194,37 +215,67 @@ app.get('/stream/:name', (req, res) => {
   }
 });
 
-// Public Synced Watch-Party Room (no password needed for friends!)
-app.get('/watch', (_req, res) => {
-  res.send(`<!DOCTYPE html>
+function renderWatchPage() {
+  return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Watch Party Room</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{background:#090b10;color:#f3f4f6;font-family:system-ui,sans-serif;display:flex;flex-direction:column;min-height:100vh}
-  header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:#12151f;border-bottom:1px solid #23283a}
-  #title{font-weight:700;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  header{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 14px;background:#12151f;border-bottom:1px solid #23283a;flex-wrap:wrap}
+  #title{font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:120px}
+  select{background:#1c2130;color:#fff;border:1px solid #374151;border-radius:8px;padding:6px 8px;font-size:12px;max-width:180px}
   #viewers{font-size:12px;background:#5865f2;padding:4px 10px;border-radius:999px;flex-shrink:0}
   main{flex:1;display:flex;align-items:center;justify-content:center;background:#000;position:relative}
-  video{width:100%;max-height:82vh;background:#000}
-  .bar{display:flex;gap:8px;justify-content:center;padding:12px;background:#12151f;flex-wrap:wrap}
-  button{padding:9px 14px;border:0;border-radius:8px;background:#262c3f;color:#fff;font-weight:600;cursor:pointer}
+  video{width:100%;max-height:78vh;background:#000}
+  .bar{display:flex;gap:8px;justify-content:center;padding:10px;background:#12151f;flex-wrap:wrap}
+  button{padding:8px 12px;border:0;border-radius:8px;background:#262c3f;color:#fff;font-weight:600;font-size:13px;cursor:pointer}
   button.primary{background:#5865f2}
 </style></head><body>
-<header><div id="title">Waiting for movie...</div><div id="viewers">1 watching</div></header>
+<header>
+  <div id="title">Waiting for movie...</div>
+  <select id="moviePicker" onchange="pickMovie(this.value)"><option value="">Pick a movie...</option></select>
+  <div id="viewers">1 watching</div>
+</header>
 <main><video id="v" controls playsinline></video></main>
 <div class="bar">
   <button class="primary" onclick="sendCtrl(false, v.currentTime)">Play for All</button>
   <button onclick="sendCtrl(true, v.currentTime)">Pause for All</button>
   <button onclick="sendCtrl(v.paused, Math.max(0, v.currentTime - 10))">-10s</button>
   <button onclick="sendCtrl(v.paused, v.currentTime + 10)">+10s</button>
-  <button onclick="sendCtrl(v.paused, v.currentTime)">Sync Everyone</button>
+  <button onclick="sendCtrl(v.paused, v.currentTime)">Sync</button>
 </div>
 <script>
+  const params = new URLSearchParams(location.search);
+  const frameId = params.get('frame_id');
+  const isDiscord = Boolean(frameId) || location.hostname.endsWith('discordsays.com');
+  const prefix = isDiscord ? '/.proxy' : '';
+
+  // Complete Discord Embedded App SDK RPC handshake with zero external CDN scripts
+  if (isDiscord && window.parent && window.parent !== window) {
+    try {
+      window.parent.postMessage([0, { v: 1, encoding: 'json', client_id: ${JSON.stringify(CLIENT_ID)}, frame_id: frameId || '' }], '*');
+    } catch (_) {}
+  }
+
   const v = document.getElementById('v');
   const titleEl = document.getElementById('title');
   const viewersEl = document.getElementById('viewers');
+  const picker = document.getElementById('moviePicker');
   let ws, currentSrc = '', ignoreEvents = false;
+
+  function resolveMediaUrl(rawSrc) {
+    if (!rawSrc) return '';
+    if (!isDiscord) return rawSrc;
+    if (rawSrc.startsWith('/')) return prefix + rawSrc;
+    try {
+      const u = new URL(rawSrc);
+      if (u.hostname === 'pixeldrain.com' || u.hostname.endsWith('.pixeldrain.com')) {
+        return prefix + '/pd' + u.pathname + u.search;
+      }
+    } catch (_) {}
+    return rawSrc;
+  }
 
   function sendCtrl(paused, currentTime) {
     if (ws && ws.readyState === 1) {
@@ -232,20 +283,41 @@ app.get('/watch', (_req, res) => {
     }
   }
 
+  function pickMovie(id) {
+    if (id && ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'selectMovie', id }));
+    }
+  }
+
+  async function loadPicker() {
+    try {
+      const res = await fetch(prefix + '/api/public-movies');
+      const data = await res.json();
+      picker.innerHTML = '<option value="">Switch movie...</option>';
+      for (const m of data.movies || []) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = m.title;
+        picker.appendChild(opt);
+      }
+    } catch (_) {}
+  }
+
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(proto + '//' + location.host + '/ws');
+    ws = new WebSocket(proto + '//' + location.host + prefix + '/ws');
     ws.onmessage = (e) => {
       const s = JSON.parse(e.data);
       if (s.type !== 'sync') return;
       viewersEl.textContent = (s.viewers || 1) + ' watching';
-      titleEl.textContent = s.title || 'No movie selected yet (use /playlocalvc in Discord)';
-      if (s.src && s.src !== currentSrc) {
-        currentSrc = s.src;
-        v.src = s.src;
+      titleEl.textContent = s.title || 'Pick a movie above or run /playlocalvc';
+      const resolved = resolveMediaUrl(s.src);
+      if (resolved && resolved !== currentSrc) {
+        currentSrc = resolved;
+        v.src = resolved;
         v.load();
       }
-      if (!s.src) return;
+      if (!resolved) return;
       ignoreEvents = true;
       if (Math.abs((v.currentTime || 0) - s.currentTime) > 1.8) {
         v.currentTime = s.currentTime;
@@ -256,15 +328,20 @@ app.get('/watch', (_req, res) => {
     };
     ws.onclose = () => setTimeout(connect, 2500);
   }
+
   v.addEventListener('play', () => { if (!ignoreEvents) sendCtrl(false, v.currentTime); });
   v.addEventListener('pause', () => { if (!ignoreEvents) sendCtrl(true, v.currentTime); });
   v.addEventListener('seeked', () => { if (!ignoreEvents) sendCtrl(v.paused, v.currentTime); });
-  connect();
-</script></body></html>`);
-});
 
-// Admin Upload Dashboard
-app.get('/', (req, res) => {
+  // Keep Render awake ONLY while someone has the movie player open
+  setInterval(() => { fetch(prefix + '/health').catch(() => {}); }, 240000);
+
+  loadPicker();
+  connect();
+</script></body></html>`;
+}
+
+function renderDashboardPage(req, res) {
   const pass = (req.query.pass || '').toString();
   if (UPLOAD_PASSWORD && pass !== UPLOAD_PASSWORD) {
     return res.send(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -288,14 +365,14 @@ input,button{width:100%;padding:12px;border-radius:8px;margin-top:10px;box-sizin
   .acts{display:flex;gap:6px;flex-shrink:0}.sm{width:auto;padding:6px 10px;font-size:12px}.del{background:#dc2626}
 </style></head><body><div class="card">
   <h1>Movie Watch-Party Dashboard</h1>
-  <p class="sub">Upload movies or save direct MP4 links here, then pick them with <b>/playlocalvc</b> in Discord.</p>
-  <input id="f" type="file" accept="video/*,audio/*,.mkv"/>
-  <button id="ub" onclick="upFile()">Upload Movie File</button>
-  <progress id="p" max="100" value="0"></progress>
-  <hr style="border:0;border-top:1px solid #2b3040;margin:16px 0"/>
-  <input id="lt" type="text" placeholder="Movie Title (for direct link)"/>
-  <input id="lu" type="url" placeholder="Direct MP4/WebM URL (optional, saves disk space)"/>
+  <p class="sub">Save Pixeldrain direct links (<code>/api/file/ID</code>) or upload clips, then watch inside Discord Activities or <b>/playlocalvc</b>.</p>
+  <input id="lt" type="text" placeholder="Movie Title"/>
+  <input id="lu" type="url" placeholder="Direct MP4 / Pixeldrain (/api/file/...) URL"/>
   <button onclick="addLink()">Save Direct Movie Link</button>
+  <hr style="border:0;border-top:1px solid #2b3040;margin:16px 0"/>
+  <input id="f" type="file" accept="video/*,audio/*,.mkv"/>
+  <button id="ub" onclick="upFile()">Upload Small File (&lt;100 MB)</button>
+  <progress id="p" max="100" value="0"></progress>
   <div id="st"></div>
   <h3 style="margin-top:18px">Your Movies</h3>
   <div id="list">Loading...</div>
@@ -325,7 +402,7 @@ input,button{width:100%;padding:12px;border-radius:8px;margin-top:10px;box-sizin
     const x = new XMLHttpRequest(); x.open('POST', '/api/upload');
     if (PASS) x.setRequestHeader('x-upload-password', PASS);
     x.upload.onprogress = (e) => { if (e.lengthComputable) { const pct = Math.round(e.loaded / e.total * 100); p.value = pct; st('Uploading ' + pct + '%'); } };
-    x.onload = () => { b.disabled = false; st(x.status < 300 ? 'Uploaded! Use /playlocalvc in Discord.' : 'Error: ' + x.responseText); load(); };
+    x.onload = () => { b.disabled = false; st(x.status < 300 ? 'Uploaded! Use /playlocalvc or Discord Activity.' : 'Error: ' + x.responseText); load(); };
     x.send(fd);
   }
   async function addLink() {
@@ -344,6 +421,16 @@ input,button{width:100%;padding:12px;border-radius:8px;margin-top:10px;box-sizin
   }
   load();
 </script></body></html>`);
+}
+
+// Serve Watch-Party player at /watch AND at / when opened inside a Discord Activity
+app.get('/watch', (_req, res) => res.send(renderWatchPage()));
+app.get('/admin', renderDashboardPage);
+app.get('/', (req, res) => {
+  if (req.query.frame_id || (req.headers.referer || '').includes('discordsays.com')) {
+    return res.send(renderWatchPage());
+  }
+  return renderDashboardPage(req, res);
 });
 
 app.get('/api/movies', checkPassword, (_req, res) => res.json({ movies: listAllMovies() }));
@@ -382,14 +469,14 @@ app.delete('/api/movies/:id', checkPassword, (req, res) => {
   res.json({ status: 'deleted' });
 });
 
-server.listen(PORT, () => console.log(`Watch-Party Dashboard + Sync Server running on port ${PORT}`));
+server.listen(PORT, () => console.log(`Watch-Party Activity + Dashboard running on port ${PORT}`));
 
 // -------------------- Discord Slash Commands --------------------
 const commands = [
-  new SlashCommandBuilder().setName('playlocalvc').setDescription('Pick a movie from your dashboard to stream in the Watch-Party room'),
+  new SlashCommandBuilder().setName('playlocalvc').setDescription('Pick a movie from your dashboard to stream in Discord Activity or Watch Room'),
   new SlashCommandBuilder().setName('upload').setDescription('Get your private Movie Upload Dashboard link'),
-  new SlashCommandBuilder().setName('pause').setDescription('Pause the movie for everyone in the Watch-Party room'),
-  new SlashCommandBuilder().setName('resume').setDescription('Resume the movie for everyone in the Watch-Party room'),
+  new SlashCommandBuilder().setName('pause').setDescription('Pause the movie for everyone'),
+  new SlashCommandBuilder().setName('resume').setDescription('Resume the movie for everyone'),
 ].map((c) => c.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(TOKEN);
@@ -405,8 +492,8 @@ client.on('interactionCreate', async (interaction) => {
 
   if (interaction.commandName === 'upload') {
     const dashUrl = baseUrl
-      ? `${baseUrl}/?pass=${encodeURIComponent(UPLOAD_PASSWORD)}`
-      : 'Set `PUBLIC_URL` in your hosting environment variables first.';
+      ? `${baseUrl}/admin?pass=${encodeURIComponent(UPLOAD_PASSWORD)}`
+      : 'Set `PUBLIC_URL` in Render Environment Variables first.';
     return interaction.reply({ content: `**Movie Upload Dashboard:** ${dashUrl}`, ephemeral: true });
   }
 
@@ -429,7 +516,7 @@ client.on('interactionCreate', async (interaction) => {
     const movies = listAllMovies().slice(0, 25);
     if (!movies.length) {
       return interaction.reply({
-        content: 'No movies uploaded yet! Run `/upload` to open your Movie Dashboard.',
+        content: 'No movies saved yet! Run `/upload` to open your Movie Dashboard.',
         ephemeral: true,
       });
     }
@@ -446,7 +533,7 @@ client.on('interactionCreate', async (interaction) => {
       );
 
     const msg = await interaction.reply({
-      embeds: [new EmbedBuilder().setColor(0x5865f2).setTitle('Movie Dashboard').setDescription('Pick a movie to start a synced HD Watch-Party:')],
+      embeds: [new EmbedBuilder().setColor(0x5865f2).setTitle('Movie Dashboard').setDescription('Pick a movie to stream in your Discord Activity or Watch Room:')],
       components: [new ActionRowBuilder().addComponents(menu)],
       fetchReply: true,
     });
@@ -474,10 +561,10 @@ client.on('interactionCreate', async (interaction) => {
       const embed = new EmbedBuilder()
         .setColor(0x57f287)
         .setTitle(`Now Streaming: ${movie.title}`)
-        .setDescription('Join the VC to talk and tap the button below to watch together in synced HD!');
+        .setDescription('Launch **Local VC Media Bot** from the **Activities (rocket)** button in your VC — or tap the button below to open in browser!');
 
       const components = watchUrl
-        ? [new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel('Watch Movie Together').setStyle(ButtonStyle.Link).setURL(watchUrl))]
+        ? [new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel('Open in Browser').setStyle(ButtonStyle.Link).setURL(watchUrl))]
         : [];
 
       await interaction.editReply({ embeds: [embed], components });
